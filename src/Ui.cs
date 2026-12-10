@@ -34,6 +34,7 @@ namespace Offline2FA
         public static readonly Font TitleFont = new Font("Segoe UI Semibold", 10.5f);
         public static readonly Font HeadingFont = new Font("Segoe UI Semibold", 14f);
         public static readonly Font CodeFont = new Font("Segoe UI Semibold", 21f);
+        public static readonly Font CompactCodeFont = new Font("Segoe UI Semibold", 13f);
 
         static float ReadScale()
         {

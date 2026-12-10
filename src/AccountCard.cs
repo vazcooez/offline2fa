@@ -16,6 +16,8 @@ namespace Offline2FA
         const int RevealSeconds = 10;
 
         public readonly Account Account;
+        /// <summary>Single-line row: name, code and Copy. Remove stays available from the right-click menu.</summary>
+        public readonly bool Compact;
         public event EventHandler CopyRequested;
         public event EventHandler RemoveRequested;
         public event EventHandler RenameRequested;
@@ -31,15 +33,16 @@ namespace Offline2FA
         long revealedCounter = long.MinValue;
         Rectangle copyRect, removeRect;
 
-        public AccountCard(Account account)
+        public AccountCard(Account account, bool compact)
         {
             Account = account;
+            Compact = compact;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer
                 | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
             SetStyle(ControlStyles.Selectable, false);
             BackColor = Ui.Window;
-            Height = Ui.Px(84);
-            Margin = new Padding(0, 0, 0, Ui.Px(10));
+            Height = RowHeight(compact);
+            Margin = new Padding(0, 0, 0, RowGap(compact));
             Cursor = Cursors.Hand;
 
             try { key = Base32.Decode(account.Secret); }
@@ -50,6 +53,16 @@ namespace Offline2FA
             menu.Items.Add("Rename…", null, delegate { Raise(RenameRequested); });
             menu.Items.Add("Remove from list…", null, delegate { Raise(RemoveRequested); });
             ContextMenuStrip = menu;
+        }
+
+        public static int RowHeight(bool compact)
+        {
+            return Ui.Px(compact ? 44 : 84);
+        }
+
+        public static int RowGap(bool compact)
+        {
+            return Ui.Px(compact ? 6 : 10);
         }
 
         /// <summary>The code currently displayed, or null if the secret is invalid.</summary>
@@ -115,9 +128,15 @@ namespace Offline2FA
         protected override void OnLayout(LayoutEventArgs e)
         {
             base.OnLayout(e);
-            int pad = Ui.Px(16);
-            int h = Ui.Px(32);
+            int pad = Ui.Px(Compact ? 10 : 16);
+            int h = Ui.Px(Compact ? 28 : 32);
             int y = (Height - h) / 2;
+            if (Compact)
+            {
+                removeRect = Rectangle.Empty;
+                copyRect = new Rectangle(Width - pad - Ui.Px(64), y, Ui.Px(64), h);
+                return;
+            }
             removeRect = new Rectangle(Width - pad - Ui.Px(78), y, Ui.Px(78), h);
             copyRect = new Rectangle(removeRect.Left - Ui.Px(8) - Ui.Px(70), y, Ui.Px(70), h);
         }
@@ -128,7 +147,7 @@ namespace Offline2FA
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.Clear(BackColor);
 
-            using (GraphicsPath card = Ui.RoundedRect(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Ui.Px(10)))
+            using (GraphicsPath card = Ui.RoundedRect(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), Ui.Px(Compact ? 8 : 10)))
             using (var fill = new SolidBrush(hot != Hot.None ? Ui.SurfaceHover : Ui.Surface))
             using (var pen = new Pen(hot != Hot.None ? Ui.BorderStrong : Ui.Border))
             {
@@ -140,6 +159,11 @@ namespace Offline2FA
             const TextFormatFlags measure = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
             const TextFormatFlags flags = measure | TextFormatFlags.EndEllipsis;
             var unbounded = new Size(int.MaxValue, int.MaxValue);
+            if (Compact)
+            {
+                PaintCompact(g, measure, flags, unbounded);
+                return;
+            }
             int pad = Ui.Px(16);
             int textRight = copyRect.Left - Ui.Px(12);
 
@@ -192,6 +216,61 @@ namespace Offline2FA
             bool copied = copiedUntil != DateTime.MinValue;
             DrawButton(g, copyRect, copied ? "Copied" : "Copy", copied ? Ui.Success : Ui.Text, hot == Hot.Copy ? Ui.ButtonHover : Ui.Surface);
             DrawButton(g, removeRect, "Remove", Ui.Danger, hot == Hot.Remove ? Ui.DangerSoft : Ui.Surface);
+        }
+
+        void PaintCompact(Graphics g, TextFormatFlags measure, TextFormatFlags flags, Size unbounded)
+        {
+            int pad = Ui.Px(12);
+
+            // Right side, from the Copy button leftwards: countdown, then the code.
+            int right = copyRect.Left - Ui.Px(10);
+            Color codeColor = Ui.Accent;
+            if (key == null)
+            {
+                string invalid = "Invalid secret key";
+                Size s = TextRenderer.MeasureText(g, invalid, Ui.SmallFont, unbounded, measure);
+                right -= s.Width;
+                TextRenderer.DrawText(g, invalid, Ui.SmallFont, new Point(right, (Height - s.Height) / 2), Ui.Danger, measure);
+            }
+            else
+            {
+                codeColor = remaining <= 5 ? Ui.Danger : Ui.Accent;
+                string secs = remaining + "s";
+                Size secsSize = TextRenderer.MeasureText(g, "88s", Ui.SmallFont, unbounded, measure);
+                right -= secsSize.Width;
+                TextRenderer.DrawText(g, secs, Ui.SmallFont, new Rectangle(right, (Height - secsSize.Height) / 2, secsSize.Width, secsSize.Height),
+                    Ui.Muted, measure | TextFormatFlags.Right);
+                int d = Ui.Px(12);
+                right -= Ui.Px(4) + d;
+                var ring = new Rectangle(right, (Height - d) / 2, d, d);
+                using (var track = new SolidBrush(Ui.Border))
+                    g.FillEllipse(track, ring);
+                using (var arc = new SolidBrush(codeColor))
+                    g.FillPie(arc, ring, -90, 360f * remaining / Account.SafePeriod);
+
+                string shown = Totp.Format(revealUntil != DateTime.MinValue ? code : Mask(code));
+                Size codeSize = TextRenderer.MeasureText(g, shown, Ui.CompactCodeFont, unbounded, measure);
+                right -= Ui.Px(8) + codeSize.Width;
+                TextRenderer.DrawText(g, shown, Ui.CompactCodeFont, new Point(right, (Height - codeSize.Height) / 2), codeColor, measure);
+            }
+
+            // Left side: name, then the account in muted text, cut with an ellipsis if needed.
+            int textRight = right - Ui.Px(12);
+            Size titleSize = TextRenderer.MeasureText(g, Account.Title, Ui.TitleFont, unbounded, measure);
+            int titleWidth = Math.Min(titleSize.Width, Math.Max(0, textRight - pad));
+            int titleY = (Height - titleSize.Height) / 2;
+            TextRenderer.DrawText(g, Account.Title, Ui.TitleFont, new Rectangle(pad, titleY, titleWidth, titleSize.Height), Ui.Text, flags);
+            string subtitle = Account.Subtitle;
+            int subX = pad + titleWidth + Ui.Px(8);
+            if (subtitle != null && subX + Ui.Px(24) < textRight)
+            {
+                int smallHeight = TextRenderer.MeasureText(g, "Ag", Ui.SmallFont, unbounded, measure).Height;
+                int subY = titleY + (titleSize.Height - smallHeight) / 2 + Ui.Px(1);
+                TextRenderer.DrawText(g, subtitle, Ui.SmallFont, new Rectangle(subX, subY, textRight - subX, smallHeight), Ui.Muted, flags);
+            }
+
+            bool copied = copiedUntil != DateTime.MinValue;
+            DrawButton(g, copyRect, copied ? "Copied" : "Copy", copied ? Ui.Success : Ui.Text, hot == Hot.Copy ? Ui.ButtonHover : Ui.Surface);
         }
 
         static void DrawButton(Graphics g, Rectangle r, string text, Color fore, Color back)
