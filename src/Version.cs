@@ -6,7 +6,7 @@ namespace Offline2FA
     static class AppVersion
     {
         // Single source of truth for the version; build.ps1 reads it to name the release file.
-        public const string Number = "1.1.4";
+        public const string Number = "1.2.0";
         public const string Publisher = "Vazcooez LLC";
         public const string Copyright = "Copyright © 2026 Vazcooez LLC";
 
@@ -34,6 +34,18 @@ namespace Offline2FA
         // Newest first. Add an entry here (and bump AppVersion.Number) for every release.
         public static readonly ReleaseNote[] All =
         {
+            new ReleaseNote
+            {
+                Version = "1.2.0",
+                Date = "2026-12-10",
+                Changes = new[]
+                {
+                    "Add account reads QR codes: click Scan screen and show the code anywhere on your screen, or open a picture of it, paste a screenshot (Ctrl+V) or drop an image file on the window.",
+                    "Paste an otpauth:// link or a Google Authenticator export link (otpauth-migration://). An export with several accounts adds them all at once.",
+                    "View menu: compact view shows each account on one line.",
+                    "Accounts are sorted by name, A to Z by default. Choose Z to A in the View menu. The tray menu uses the same order."
+                }
+            },
             new ReleaseNote
             {
                 Version = "1.1.4",
@@ -98,7 +110,8 @@ namespace Offline2FA
 
         public const string AboutText =
             "Offline 2FA generates the sign-in codes used for two-factor authentication (the same codes an authenticator app on your phone shows) without any internet connection.\r\n\r\n" +
-            "•  Add account: paste the secret key a website gives you when you turn on two-factor authentication. A name is optional.\r\n" +
+            "•  Add account: paste the secret key a website gives you when you turn on two-factor authentication, or read its QR code from the screen, a picture or the clipboard. Google Authenticator exports can be imported too. A name is optional.\r\n" +
+            "•  View: switch between normal and compact rows, and sort by name A to Z or Z to A.\r\n" +
             "•  Codes are masked except for the last digit. Click a code, or Copy, to copy it and see it in full for 10 seconds, then paste it into the website. Codes refresh every 30 seconds, and the clipboard is cleared after 30 seconds.\r\n" +
             "•  Remove hides an account from the list without deleting it. Restore it at any time from Removed.\r\n" +
             "•  History lists everything that happened, with timestamps.\r\n" +

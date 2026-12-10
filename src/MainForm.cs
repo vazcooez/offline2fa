@@ -31,12 +31,14 @@ namespace Offline2FA
         readonly Panel header;
         readonly Label titleLabel;
         readonly FlowLayoutPanel toolbar;
-        readonly Button addButton, historyButton, removedButton, lockButton, moreButton;
+        readonly Button addButton, historyButton, removedButton, lockButton, moreButton, viewButton;
         readonly TextBox search;
         readonly BufferedFlowPanel list;
         readonly Label emptyLabel;
         readonly Label status;
         readonly ContextMenuStrip moreMenu;
+        readonly ContextMenuStrip viewMenu;
+        readonly ToolStripMenuItem normalViewItem, compactViewItem, sortAscendingItem, sortDescendingItem;
         readonly Timer tickTimer;
         readonly Timer clipboardTimer;
 
@@ -114,7 +116,9 @@ namespace Offline2FA
             addButton = Ui.MakeButton("+  Add account", true);
             search = Ui.MakeTextBox(false);
             Ui.SetPlaceholder(search, "Search accounts");
-            header.Controls.AddRange(new Control[] { titleLabel, toolbar, addButton, search });
+            viewButton = Ui.MakeButton("View ▾", false);
+            viewButton.MinimumSize = new Size(Ui.Px(72), addButton.MinimumSize.Height);
+            header.Controls.AddRange(new Control[] { titleLabel, toolbar, addButton, search, viewButton });
             header.Resize += delegate { LayoutHeader(); };
 
             status = new Label
@@ -151,6 +155,20 @@ namespace Offline2FA
             moreMenu.Items.Add(new ToolStripSeparator());
             moreMenu.Items.Add("Exit", null, delegate { ExitApplication(); });
 
+            viewMenu = new ContextMenuStrip { Font = Ui.BaseFont };
+            normalViewItem = new ToolStripMenuItem("Normal view", null, delegate { SetCompact(false); });
+            compactViewItem = new ToolStripMenuItem("Compact view", null, delegate { SetCompact(true); });
+            sortAscendingItem = new ToolStripMenuItem("Sort by name: A to Z", null, delegate { SetSortDescending(false); });
+            sortDescendingItem = new ToolStripMenuItem("Sort by name: Z to A", null, delegate { SetSortDescending(true); });
+            viewMenu.Items.AddRange(new ToolStripItem[] { normalViewItem, compactViewItem, new ToolStripSeparator(), sortAscendingItem, sortDescendingItem });
+            viewMenu.Opening += delegate
+            {
+                normalViewItem.Checked = !AppSettings.CompactView;
+                compactViewItem.Checked = AppSettings.CompactView;
+                sortAscendingItem.Checked = !AppSettings.SortDescending;
+                sortDescendingItem.Checked = AppSettings.SortDescending;
+            };
+
             // Tray icon: closing the window keeps the app running here.
             trayMenu = new ContextMenuStrip { Font = Ui.BaseFont };
             trayMenu.Opening += delegate { BuildTrayMenu(); };
@@ -168,6 +186,7 @@ namespace Offline2FA
             removedButton.Click += delegate { ShowRemoved(); };
             lockButton.Click += delegate { Lock("Locked manually"); };
             moreButton.Click += delegate { moreMenu.Show(moreButton, new Point(0, moreButton.Height)); };
+            viewButton.Click += delegate { viewMenu.Show(viewButton, new Point(0, viewButton.Height)); };
             search.TextChanged += delegate { Rebuild(); };
             search.KeyDown += OnSearchKeyDown;
 
@@ -265,6 +284,7 @@ namespace Offline2FA
                 tickTimer.Dispose();
                 clipboardTimer.Dispose();
                 moreMenu.Dispose();
+                viewMenu.Dispose();
                 emptyLabel.Dispose();
             }
             base.Dispose(disposing);
@@ -281,15 +301,17 @@ namespace Offline2FA
 
             int rowY = Ui.Px(56);
             addButton.Location = new Point(pad, rowY);
+            viewButton.Location = new Point(width - pad - viewButton.Width, rowY);
             search.Left = addButton.Right + Ui.Px(10);
             search.Top = rowY + (addButton.Height - search.Height) / 2;
-            search.Width = Math.Max(Ui.Px(80), width - search.Left - pad);
+            search.Width = Math.Max(Ui.Px(80), viewButton.Left - Ui.Px(10) - search.Left);
         }
 
         int CardWidth(int itemCount)
         {
             int width = list.ClientSize.Width - list.Padding.Horizontal;
-            int contentHeight = list.Padding.Vertical + itemCount * Ui.Px(94);
+            bool compact = AppSettings.CompactView;
+            int contentHeight = list.Padding.Vertical + itemCount * (AccountCard.RowHeight(compact) + AccountCard.RowGap(compact));
             if (!list.VerticalScroll.Visible && contentHeight > list.ClientSize.Height)
                 width -= SystemInformation.VerticalScrollBarWidth;
             return Math.Max(Ui.Px(200), width);
@@ -310,18 +332,15 @@ namespace Offline2FA
             string filter = search.Text.Trim();
             long now = Totp.UnixNow();
             var items = new List<Control>();
-            int active = 0, removed = 0;
-            foreach (Account a in vault.Data.Accounts)
+            bool compact = AppSettings.CompactView;
+            List<Account> visible = SortedAccounts();
+            int active = visible.Count;
+            int removed = vault.Data.Accounts.Count - active;
+            foreach (Account a in visible)
             {
-                if (a.Hidden)
-                {
-                    removed++;
-                    continue;
-                }
-                active++;
                 if (filter.Length > 0 && !Matches(a, filter)) continue;
 
-                var card = new AccountCard(a);
+                var card = new AccountCard(a, compact);
                 card.CopyRequested += delegate(object s, EventArgs e) { CopyCode((AccountCard)s); };
                 card.RemoveRequested += delegate(object s, EventArgs e) { RemoveAccount((AccountCard)s); };
                 card.RenameRequested += delegate(object s, EventArgs e) { RenameAccount((AccountCard)s); };
@@ -355,6 +374,40 @@ namespace Offline2FA
             list.Controls.Clear();
             foreach (Control c in old)
                 if (c != emptyLabel) c.Dispose();
+        }
+
+        /// <summary>Accounts that are not removed, sorted by name (A to Z unless the user chose Z to A).</summary>
+        List<Account> SortedAccounts()
+        {
+            var accounts = new List<Account>();
+            foreach (Account a in vault.Data.Accounts)
+                if (!a.Hidden) accounts.Add(a);
+            bool descending = AppSettings.SortDescending;
+            StringComparer names = StringComparer.CurrentCultureIgnoreCase;
+            // List.Sort is not stable, so ties fall back to the order the accounts were added.
+            var order = new Dictionary<Account, int>();
+            for (int i = 0; i < accounts.Count; i++) order[accounts[i]] = i;
+            accounts.Sort(delegate(Account x, Account y)
+            {
+                int c = names.Compare(x.DisplayName, y.DisplayName);
+                if (descending) c = -c;
+                return c != 0 ? c : order[x].CompareTo(order[y]);
+            });
+            return accounts;
+        }
+
+        void SetCompact(bool compact)
+        {
+            if (AppSettings.CompactView == compact) return;
+            AppSettings.CompactView = compact;
+            Rebuild();
+        }
+
+        void SetSortDescending(bool descending)
+        {
+            if (AppSettings.SortDescending == descending) return;
+            AppSettings.SortDescending = descending;
+            Rebuild();
         }
 
         static bool Matches(Account a, string filter)
@@ -511,9 +564,8 @@ namespace Offline2FA
             }
             else
             {
-                foreach (Account account in vault.Data.Accounts)
+                foreach (Account account in SortedAccounts())
                 {
-                    if (account.Hidden) continue;
                     Account target = account;
                     var item = new ToolStripMenuItem(account.DisplayName.Replace("&", "&&"), null, delegate { CopyCode(target, true); });
                     item.Tag = account;
@@ -734,22 +786,26 @@ namespace Offline2FA
             {
                 if (RunModal(delegate { return form.ShowDialog(this); }) != DialogResult.OK) return;
 
-                Account account = form.Result;
-                vault.Data.Accounts.Add(account);
-                HistoryEntry entry = vault.Log("Account added", account,
-                    account.Digits + " digits, " + account.Period + "s, " + account.Algorithm);
+                List<Account> added = form.Results;
+                var entries = new List<HistoryEntry>();
+                foreach (Account account in added)
+                {
+                    vault.Data.Accounts.Add(account);
+                    entries.Add(vault.Log("Account added", account,
+                        account.Digits + " digits, " + account.Period + "s, " + account.Algorithm));
+                }
                 if (!TrySave())
                 {
-                    vault.Data.Accounts.Remove(account);
-                    vault.Data.History.Remove(entry);
+                    foreach (Account account in added) vault.Data.Accounts.Remove(account);
+                    foreach (HistoryEntry entry in entries) vault.Data.History.Remove(entry);
                     return;
                 }
 
                 search.Text = "";
                 Rebuild();
                 foreach (AccountCard card in Cards())
-                    if (card.Account == account) list.ScrollControlIntoView(card);
-                SetStatus("Added " + account.DisplayName + ".", true);
+                    if (card.Account == added[0]) list.ScrollControlIntoView(card);
+                SetStatus(added.Count == 1 ? "Added " + added[0].DisplayName + "." : "Added " + added.Count + " accounts.", true);
             }
         }
 

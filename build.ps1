@@ -28,7 +28,7 @@ if (-not (Test-Path assets\app.ico)) {
 
 Write-Host 'Running self-tests...'
 Invoke-Csc @('/target:exe', '/out:build\SelfTest.exe', '/nowarn:649', '/r:System.Runtime.Serialization.dll',
-    'src\Totp.cs', 'src\Vault.cs', 'tests\SelfTest.cs')
+    'src\Totp.cs', 'src\OtpMigration.cs', 'src\QrDecoder.cs', 'src\Vault.cs', 'tests\SelfTest.cs')
 & build\SelfTest.exe
 if ($LASTEXITCODE -ne 0) { throw 'Self-tests failed.' }
 

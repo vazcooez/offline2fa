@@ -22,6 +22,25 @@ namespace Offline2FA
             return sb.ToString();
         }
 
+        public static string Encode(byte[] data)
+        {
+            var sb = new StringBuilder((data.Length * 8 + 4) / 5);
+            int buffer = 0, bits = 0;
+            foreach (byte b in data)
+            {
+                buffer = (buffer << 8) | b;
+                bits += 8;
+                while (bits >= 5)
+                {
+                    bits -= 5;
+                    sb.Append(Alphabet[(buffer >> bits) & 31]);
+                }
+                buffer &= (1 << bits) - 1;
+            }
+            if (bits > 0) sb.Append(Alphabet[(buffer << (5 - bits)) & 31]);
+            return sb.ToString();
+        }
+
         public static byte[] Decode(string input)
         {
             string s = Normalize(input);

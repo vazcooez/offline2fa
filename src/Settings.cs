@@ -13,6 +13,8 @@ namespace Offline2FA
     {
         [DataMember(Name = "vaultPath", Order = 0, EmitDefaultValue = false)] public string VaultPath;
         [DataMember(Name = "lastSeenVersion", Order = 1, EmitDefaultValue = false)] public string LastSeenVersionValue;
+        [DataMember(Name = "compactView", Order = 2, EmitDefaultValue = false)] public bool CompactViewValue;
+        [DataMember(Name = "sortDescending", Order = 3, EmitDefaultValue = false)] public bool SortDescendingValue;
 
         static bool portable;
         static AppSettings stored = new AppSettings();
@@ -21,6 +23,20 @@ namespace Offline2FA
         public static string LastSeenVersion
         {
             get { return stored.LastSeenVersionValue; }
+        }
+
+        /// <summary>Show accounts as single-line rows.</summary>
+        public static bool CompactView
+        {
+            get { return stored.CompactViewValue; }
+            set { stored.CompactViewValue = value; Save(); }
+        }
+
+        /// <summary>Sort accounts by name Z to A instead of the default A to Z (main list and tray menu).</summary>
+        public static bool SortDescending
+        {
+            get { return stored.SortDescendingValue; }
+            set { stored.SortDescendingValue = value; Save(); }
         }
 
         static string ExeDirectory

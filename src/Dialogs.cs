@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Forms;
 
@@ -504,29 +505,56 @@ namespace Offline2FA
 
     sealed class AddAccountForm : DialogBase
     {
+        const int ScanMinutes = 2;
+
         readonly IList<Account> existing;
         readonly TextBox secret, name;
         readonly CheckBox show;
         readonly ComboBox digits, period, algorithm;
         readonly Label preview;
+        readonly Label scanHint;
+        readonly Button scanButton, addButton;
         readonly Timer previewTimer;
         readonly LinkLabel advancedToggle;
         readonly TableLayoutPanel advanced;
         readonly Label advancedHint;
         bool updating;
 
-        public Account Result { get; private set; }
+        // Several accounts from an export link or from several QR codes at once.
+        List<OtpAuthInfo> batch;
+        string batchText;
 
-        public AddAccountForm(IList<Account> existing) : base("Add account", 420)
+        volatile bool scanning;
+        int scanGeneration;
+
+        public List<Account> Results { get; private set; }
+
+        public AddAccountForm(IList<Account> existing) : base("Add account", 440)
         {
             this.existing = existing;
 
             AddHeading("Add account");
-            AddText("Paste the secret key the website gave you when you turned on two-factor authentication. That is all that's needed.", true);
+            AddText("Paste the secret key the website gave you, or a setup link (otpauth://, or otpauth-migration:// from Google Authenticator's export). " +
+                "You can also read the QR code from your screen, an image file or the clipboard.", true);
 
-            secret = AddField("Secret key", Ui.MakeTextBox(true));
+            secret = AddField("Secret key or link", Ui.MakeTextBox(true));
             secret.Margin = new Padding(0, 0, 0, Ui.Px(4));
-            show = AddControl(new CheckBox { Text = "Show key while typing", AutoSize = true, Font = Ui.SmallFont, ForeColor = Ui.Muted }, Ui.Px(12));
+            show = AddControl(new CheckBox { Text = "Show key while typing", AutoSize = true, Font = Ui.SmallFont, ForeColor = Ui.Muted }, Ui.Px(8));
+
+            var qrRow = new FlowLayoutPanel { WrapContents = false, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = Padding.Empty };
+            scanButton = Ui.MakeButton("Scan screen", false);
+            var openButton = Ui.MakeButton("Open image…", false);
+            var pasteButton = Ui.MakeButton("Paste image", false);
+            foreach (Button b in new[] { scanButton, openButton, pasteButton })
+            {
+                b.Margin = new Padding(0, 0, Ui.Px(8), 0);
+                qrRow.Controls.Add(b);
+            }
+            AddControl(qrRow, Ui.Px(4));
+            scanHint = AddText("", true);
+            scanHint.Font = Ui.SmallFont;
+            scanHint.Visible = false;
+
             name = AddField("Name (optional)", Ui.MakeTextBox(false));
             Ui.SetPlaceholder(name, "e.g. GitHub, work email");
 
@@ -568,15 +596,19 @@ namespace Offline2FA
             AddError();
 
             Button cancel;
-            Button add = AddButtons("Add account", "Cancel", out cancel);
-            AcceptButton = add;
-            add.Click += delegate { Submit(); };
+            addButton = AddButtons("Add account", "Cancel", out cancel);
+            AcceptButton = addButton;
+            addButton.Click += delegate { Submit(); };
 
             secret.TextChanged += delegate { OnSecretChanged(); };
             show.CheckedChanged += delegate { secret.UseSystemPasswordChar = !show.Checked; };
             digits.SelectedIndexChanged += delegate { UpdatePreview(); };
             period.TextChanged += delegate { UpdatePreview(); };
             algorithm.SelectedIndexChanged += delegate { UpdatePreview(); };
+            scanButton.Click += delegate { if (scanning) StopScan(null); else StartScan(); };
+            openButton.Click += delegate { OpenImage(); };
+            pasteButton.Click += delegate { PasteImage(true); };
+            EnableImageDrop(this);
 
             previewTimer = new Timer { Interval = 1000 };
             previewTimer.Tick += delegate { UpdatePreview(); };
@@ -606,36 +638,316 @@ namespace Offline2FA
             return combo;
         }
 
+        // ---------------------------------------------------------------- typed or pasted text
+
         void OnSecretChanged()
         {
             if (updating) return;
-            if (OtpAuthUri.IsUri(secret.Text))
+            ClearBatch();
+            string text = secret.Text.Trim();
+            if (OtpAuthUri.IsUri(text) || OtpMigration.IsUri(text))
             {
-                OtpAuthInfo info;
-                string error;
-                if (OtpAuthUri.TryParse(secret.Text, out info, out error))
-                {
-                    updating = true;
-                    secret.Text = info.Secret;
-                    updating = false;
-                    if (name.Text.Trim().Length == 0) name.Text = LinkLabelText(info);
-                    digits.SelectedItem = info.Digits.ToString(CultureInfo.InvariantCulture);
-                    period.Text = info.Period.ToString(CultureInfo.InvariantCulture);
-                    algorithm.SelectedItem = info.Algorithm;
-                    if (info.Digits != 6 || info.Period != 30 || info.Algorithm != "SHA1") SetAdvancedVisible(true);
-                    SetError(null);
-                }
-                else
-                {
-                    SetError(error);
-                }
+                ApplyCodes(new List<string> { text }, null);
             }
             else
             {
                 SetError(null);
+                UpdatePreview();
             }
+        }
+
+        /// <summary>Uses decoded QR texts or a pasted link. source names where codes came from, or null for typed text.</summary>
+        void ApplyCodes(List<string> texts, string source)
+        {
+            if (texts.Count == 0)
+            {
+                SetError("No QR code was found in the " + source + ". Make sure the whole code is visible and not too small.");
+                return;
+            }
+
+            var accounts = new List<OtpAuthInfo>();
+            var notes = new List<string>();
+            string firstError = null;
+            foreach (string text in texts)
+            {
+                string error;
+                if (OtpAuthUri.IsUri(text))
+                {
+                    OtpAuthInfo info;
+                    if (OtpAuthUri.TryParse(text, out info, out error)) accounts.Add(info);
+                    else if (firstError == null) firstError = error;
+                }
+                else if (OtpMigration.IsUri(text))
+                {
+                    MigrationBatch export;
+                    if (OtpMigration.TryParse(text, out export, out error))
+                    {
+                        accounts.AddRange(export.Accounts);
+                        foreach (string skipped in export.Skipped) notes.Add("Skipped " + skipped + ".");
+                        if (export.BatchSize > 1)
+                            notes.Add(export.BatchIndex + 1 < export.BatchSize
+                                ? "This is QR code " + (export.BatchIndex + 1) + " of " + export.BatchSize +
+                                  " from the export. Add these, then click Add account again for the next one."
+                                : "This is the last QR code (" + export.BatchSize + " of " + export.BatchSize + ") from the export.");
+                    }
+                    else if (firstError == null) firstError = error;
+                }
+                else if (source != null && LooksLikeSecret(text))
+                {
+                    accounts.Add(new OtpAuthInfo { Secret = Base32.Normalize(text) });
+                }
+                else if (firstError == null && source != null)
+                {
+                    firstError = "This QR code is not a two-factor setup code.";
+                }
+            }
+
+            if (accounts.Count == 0)
+            {
+                if (notes.Count > 0) firstError = string.Join(" ", notes.ToArray());
+                SetError(firstError ?? "No usable account was found.");
+                if (source == null) UpdatePreview();
+                return;
+            }
+            SetError(null);
+
+            if (accounts.Count == 1 && notes.Count == 0)
+            {
+                OtpAuthInfo info = accounts[0];
+                updating = true;
+                secret.Text = info.Secret;
+                updating = false;
+                string label = LinkLabelText(info);
+                if (name.Text.Trim().Length == 0 || source != null) name.Text = label;
+                digits.SelectedItem = info.Digits.ToString(CultureInfo.InvariantCulture);
+                period.Text = info.Period.ToString(CultureInfo.InvariantCulture);
+                algorithm.SelectedItem = info.Algorithm;
+                if (info.Digits != 6 || info.Period != 30 || info.Algorithm != "SHA1") SetAdvancedVisible(true);
+                UpdatePreview();
+                return;
+            }
+
+            // Several accounts: list them and add them all at once.
+            if (source != null)
+            {
+                updating = true;
+                secret.Text = "";
+                updating = false;
+            }
+            batch = accounts;
+            var sb = new StringBuilder();
+            sb.Append("Ready to add ").Append(accounts.Count).Append(accounts.Count == 1 ? " account:" : " accounts:");
+            int shown = 0;
+            foreach (OtpAuthInfo info in accounts)
+            {
+                if (++shown > 8)
+                {
+                    sb.Append("\r\n  … and ").Append(accounts.Count - 8).Append(" more");
+                    break;
+                }
+                string label = LinkLabelText(info);
+                sb.Append("\r\n  • ").Append(label.Length > 0 ? label : "Unnamed account");
+                if (FindExisting(info.Secret) != null) sb.Append("  (already in your vault)");
+            }
+            batchText = sb.ToString();
+            name.Enabled = false;
+            advancedToggle.Enabled = false;
+            SetAdvancedVisible(false);
+            addButton.Text = accounts.Count == 1 ? "Add account" : "Add " + accounts.Count + " accounts";
+            ShowHint(notes.Count > 0 ? string.Join("\r\n", notes.ToArray()) : null);
             UpdatePreview();
         }
+
+        static bool LooksLikeSecret(string text)
+        {
+            string key = Base32.Normalize(text);
+            if (key.Length < 16 || key.Length > 256) return false;
+            try
+            {
+                byte[] bytes = Base32.Decode(key);
+                Array.Clear(bytes, 0, bytes.Length);
+                return true;
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
+        }
+
+        void ClearBatch()
+        {
+            if (batch == null) return;
+            batch = null;
+            batchText = null;
+            name.Enabled = true;
+            advancedToggle.Enabled = true;
+            addButton.Text = "Add account";
+            if (!scanning) ShowHint(null);
+        }
+
+        void ShowHint(string text)
+        {
+            scanHint.Text = text ?? "";
+            scanHint.Visible = !string.IsNullOrEmpty(text);
+        }
+
+        // ---------------------------------------------------------------- QR sources
+
+        void OpenImage()
+        {
+            using (var dialog = new OpenFileDialog
+            {
+                Title = "Open a picture of the QR code",
+                Filter = "Images|*" + string.Join(";*", QrImage.Extensions) + "|All files|*.*"
+            })
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                ReadFile(dialog.FileName);
+            }
+        }
+
+        void ReadFile(string path)
+        {
+            List<string> codes = null;
+            string failure = null;
+            Busy(delegate
+            {
+                try { codes = QrImage.FromFile(path); }
+                catch (Exception ex) { failure = ex is OutOfMemoryException || ex is ArgumentException ? "the file is not a picture" : ex.Message; }
+                return true;
+            });
+            if (failure != null) SetError("Could not read the image: " + failure + ".");
+            else ApplyCodes(codes, "image");
+        }
+
+        /// <summary>Reads a QR code from the image on the clipboard. Returns false when there is no image.</summary>
+        bool PasteImage(bool explicitRequest)
+        {
+            List<string> codes = null;
+            string failure = null;
+            Busy(delegate
+            {
+                try { codes = QrImage.FromClipboard(); }
+                catch (Exception ex) { failure = ex.Message; }
+                return true;
+            });
+            if (failure != null)
+            {
+                SetError("Could not read the image on the clipboard: " + failure);
+                return true;
+            }
+            if (codes == null)
+            {
+                if (explicitRequest)
+                    SetError("The clipboard does not contain a picture. Take a screenshot of the QR code (Windows+Shift+S), then click Paste image.");
+                return false;
+            }
+            ApplyCodes(codes, "clipboard image");
+            return true;
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            // Ctrl+V with a screenshot on the clipboard reads it; with text it pastes as usual.
+            if (keyData == (Keys.Control | Keys.V))
+            {
+                bool hasImage = false;
+                try { hasImage = !Clipboard.ContainsText() && (Clipboard.ContainsImage() || Clipboard.ContainsFileDropList()); }
+                catch (ExternalException) { }
+                if (hasImage && PasteImage(false)) return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        void EnableImageDrop(Control control)
+        {
+            control.AllowDrop = true;
+            control.DragEnter += delegate(object s, DragEventArgs e)
+            {
+                e.Effect = DroppedImage(e.Data) != null ? DragDropEffects.Copy : DragDropEffects.None;
+            };
+            control.DragDrop += delegate(object s, DragEventArgs e)
+            {
+                string path = DroppedImage(e.Data);
+                if (path != null) BeginInvoke((MethodInvoker)delegate { ReadFile(path); });
+            };
+            foreach (Control child in control.Controls) EnableImageDrop(child);
+        }
+
+        static string DroppedImage(IDataObject data)
+        {
+            var files = data.GetData(DataFormats.FileDrop) as string[];
+            if (files == null) return null;
+            foreach (string f in files)
+                if (QrImage.IsImageFile(f)) return f;
+            return null;
+        }
+
+        void StartScan()
+        {
+            scanning = true;
+            int generation = ++scanGeneration;
+            scanButton.Text = "Stop scanning";
+            SetError(null);
+            ShowHint("Looking for a QR code on your screen… Open the page or app that shows it (move this window if it covers the code). " +
+                "Scanning stops after " + ScanMinutes + " minutes. The screen is only read in memory and never saved.");
+
+            var thread = new System.Threading.Thread(delegate() { ScanLoop(generation); }) { IsBackground = true, Name = "QR screen scan" };
+            thread.Start();
+        }
+
+        void ScanLoop(int generation)
+        {
+            DateTime until = DateTime.UtcNow.AddMinutes(ScanMinutes);
+            while (scanning && generation == scanGeneration)
+            {
+                if (DateTime.UtcNow > until)
+                {
+                    PostToUi(delegate { if (generation == scanGeneration) StopScan("No QR code found on the screen. Click Scan screen to try again."); });
+                    return;
+                }
+                List<string> found = null;
+                try { found = QrImage.FromScreen(); }
+                catch (Exception) { } // the screen cannot be read while Windows shows the secure desktop
+                if (found != null)
+                {
+                    // Other QR codes on the screen (links, payments) are ignored; keep looking for a setup code.
+                    found = found.FindAll(delegate(string t) { return OtpAuthUri.IsUri(t) || OtpMigration.IsUri(t); });
+                    if (found.Count > 0)
+                    {
+                        PostToUi(delegate
+                        {
+                            if (generation != scanGeneration || !scanning) return;
+                            StopScan(null);
+                            Activate();
+                            ApplyCodes(found, "screen");
+                        });
+                        return;
+                    }
+                }
+                System.Threading.Thread.Sleep(400);
+            }
+        }
+
+        void PostToUi(MethodInvoker action)
+        {
+            try
+            {
+                if (IsHandleCreated && !IsDisposed) BeginInvoke(action);
+            }
+            catch (InvalidOperationException) { }
+        }
+
+        void StopScan(string message)
+        {
+            scanning = false;
+            scanGeneration++;
+            scanButton.Text = "Scan screen";
+            ShowHint(null);
+            if (message != null) SetError(message);
+        }
+
+        // ---------------------------------------------------------------- preview and submit
 
         bool ReadSettings(out int digitCount, out int periodSeconds, out string algorithmName)
         {
@@ -647,8 +959,16 @@ namespace Offline2FA
 
         void UpdatePreview()
         {
+            if (batch != null)
+            {
+                preview.ForeColor = Ui.Text;
+                preview.Font = Ui.BaseFont;
+                preview.Text = batchText;
+                return;
+            }
+            preview.Font = Ui.TitleFont;
             string key = Base32.Normalize(secret.Text);
-            if (key.Length == 0 || OtpAuthUri.IsUri(secret.Text))
+            if (key.Length == 0 || OtpAuthUri.IsUri(secret.Text) || OtpMigration.IsUri(secret.Text))
             {
                 preview.ForeColor = Ui.Muted;
                 preview.Text = "A code preview appears here once you enter a key.";
@@ -680,12 +1000,41 @@ namespace Offline2FA
             preview.Text = "Current code: " + Totp.Format(code) + "   (" + (p - now % p) + "s left)";
         }
 
+        static Account MakeAccount(string issuer, string accountName, string key, int d, int p, string alg)
+        {
+            return new Account
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Issuer = issuer ?? "",
+                Name = accountName ?? "",
+                Secret = key,
+                Digits = d,
+                Period = p,
+                Algorithm = alg,
+                Created = Stamp.Now()
+            };
+        }
+
+        Account FindExisting(string key)
+        {
+            foreach (Account other in existing)
+                if (other.Secret == key) return other;
+            return null;
+        }
+
         void Submit()
         {
-            string key = Base32.Normalize(secret.Text);
-            if (key.Length == 0 || OtpAuthUri.IsUri(secret.Text))
+            if (scanning) StopScan(null);
+            if (batch != null)
             {
-                SetError("Enter the secret key from the website.");
+                SubmitBatch();
+                return;
+            }
+
+            string key = Base32.Normalize(secret.Text);
+            if (key.Length == 0 || OtpAuthUri.IsUri(secret.Text) || OtpMigration.IsUri(secret.Text))
+            {
+                SetError("Enter the secret key from the website, or read its QR code.");
                 secret.Focus();
                 return;
             }
@@ -713,34 +1062,63 @@ namespace Offline2FA
                 return;
             }
 
-            foreach (Account other in existing)
+            Account other = FindExisting(key);
+            if (other != null)
             {
-                if (other.Secret != key) continue;
                 string where = other.Hidden
                     ? "This key already belongs to the removed account \"" + other.DisplayName + "\". You can restore it from Removed instead.\r\n\r\nAdd it again anyway?"
                     : "This key is already registered as \"" + other.DisplayName + "\".\r\n\r\nAdd it again anyway?";
                 if (MessageBox.Show(this, where, Ui.AppName, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
-                break;
             }
 
-            Result = new Account
+            Results = new List<Account> { MakeAccount("", nameText, key, d, p, alg) };
+            DialogResult = DialogResult.OK;
+        }
+
+        void SubmitBatch()
+        {
+            var duplicates = new List<string>();
+            foreach (OtpAuthInfo info in batch)
+                if (FindExisting(info.Secret) != null) duplicates.Add(LinkLabelText(info));
+
+            bool includeDuplicates = true;
+            if (duplicates.Count > 0)
             {
-                Id = Guid.NewGuid().ToString("N"),
-                Issuer = "",
-                Name = nameText,
-                Secret = key,
-                Digits = d,
-                Period = p,
-                Algorithm = alg,
-                Created = Stamp.Now()
-            };
+                string list = string.Join("\r\n", duplicates.GetRange(0, Math.Min(10, duplicates.Count)).ToArray());
+                if (duplicates.Count > 10) list += "\r\n…";
+                DialogResult answer = MessageBox.Show(this,
+                    (duplicates.Count == 1 ? "This account is" : "These " + duplicates.Count + " accounts are") +
+                    " already in your vault:\r\n\r\n" + list + "\r\n\r\nYes: add them again anyway\r\nNo: skip them and add the rest",
+                    Ui.AppName, MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning);
+                if (answer == DialogResult.Cancel) return;
+                includeDuplicates = answer == DialogResult.Yes;
+            }
+
+            var results = new List<Account>();
+            int number = existing.Count;
+            foreach (OtpAuthInfo info in batch)
+            {
+                if (!includeDuplicates && FindExisting(info.Secret) != null) continue;
+                string issuer = info.Issuer ?? "", accountName = info.Name ?? "";
+                if (issuer.Length == 0 && accountName.Length == 0) accountName = "Account " + (++number);
+                results.Add(MakeAccount(issuer, accountName, info.Secret, info.Digits, info.Period, info.Algorithm));
+            }
+            if (results.Count == 0)
+            {
+                SetError("All of these accounts are already in your vault.");
+                return;
+            }
+            Results = results;
             DialogResult = DialogResult.OK;
         }
 
         protected override void OnFormClosed(FormClosedEventArgs e)
         {
+            scanning = false;
+            scanGeneration++;
             previewTimer.Stop();
             secret.Text = "";
+            batch = null;
             base.OnFormClosed(e);
         }
 
